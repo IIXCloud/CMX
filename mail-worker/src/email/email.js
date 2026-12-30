@@ -1,4 +1,3 @@
-import { errorDetails } from '../error/error-details';
 import PostalMime from 'postal-mime';
 import emailService from '../service/email-service';
 import accountService from '../service/account-service';
@@ -7,36 +6,25 @@ import { emailConst, isDel, settingConst } from '../const/entity-const';
 import emailUtils from '../utils/email-utils';
 import roleService from '../service/role-service';
 import userService from '../service/user-service';
-import telegramService from '../service/telegram-service';
-import aiService from '../service/ai-service';
-import webhookService from '../service/webhook-service';
 import { notifyMailWs } from '../websocket/notify';
 
 export async function email(message, env, ctx) {
 
 	try {
 
-		const {
-			receive,
-			tgChatId,
-			tgBotStatus,
-			forwardStatus,
-			forwardEmail,
-			webhookStatus,
-			webhookUrl,
-			webhookRetry,
-			webhookSecret,
-			ruleEmail,
-			ruleType,
-			r2Domain,
-			noRecipient,
-			blackSubject,
-			blackContent,
-			blackFrom,
-			aiCode,
-			aiCodeFilter
-		} = await settingService.query({ env });
+		const { receive, r2Domain, blackSubject, blackContent, blackFrom } =
+			await settingService.query({ env });
 
+		const account = await accountService.selectByEmailIncludeDel({ env }, message.to);
+		if (!account || account.isDel !== isDel.NORMAL || account.status !== 0) {
+			message.setReject('Recipient unavailable');
+			return;
+		}
+		const userRow = await userService.selectByIdIncludeDel({ env }, account.userId);
+		if (!userRow || userRow.status !== 0 || userRow.isDel !== isDel.NORMAL) {
+			message.setReject('Recipient unavailable');
+			return;
+		}
 		if (receive === settingConst.receive.CLOSE) {
 			message.setReject('Service suspended');
 			return;
@@ -50,26 +38,6 @@ export async function email(message, env, ctx) {
 		if (blockFlag) {
 			message.setReject('Message rejected');
 			return;
-		}
-
-		let account = await accountService.selectByEmailIncludeDel({ env: env }, message.to);
-
-		if (!account) {
-			const baseEmail = emailUtils.getBaseEmail(message.to);
-			if (baseEmail && baseEmail !== message.to) {
-				account = await accountService.selectByEmailIncludeDel({ env: env }, baseEmail);
-			}
-		}
-
-		if (!account && noRecipient === settingConst.noRecipient.CLOSE) {
-			message.setReject('Recipient not found');
-			return;
-		}
-
-		let userRow = {}
-
-		if (account) {
-			 userRow = await userService.selectByIdIncludeDel({ env: env }, account.userId);
 		}
 
 		if (account && userRow.email !== env.admin) {
@@ -94,7 +62,7 @@ export async function email(message, env, ctx) {
 		}
 
 		const toName = email.to.find(item => item.address === message.to)?.name || '';
-		const code = await aiService.extractCode({ env }, email, { aiCode, aiCodeFilter });
+		const code = ''; // No external AI processing of sign-in codes.
 		const fromAddress = email.from?.address || '';
 
 		const params = {
@@ -124,45 +92,9 @@ export async function email(message, env, ctx) {
 		// 有账号才推个人收件箱；无人收件（无 account / userId=0）只推全部邮件。
 		notifyMailWs(env, ctx, emailRow);
 
-		if (ruleType === settingConst.ruleType.RULE) {
-			if (!emailService.matchForwardRule({
-				ruleEmail,
-				userEmail: userRow?.email
-			})) {
-				return;
-			}
-		}
-
-		//转发到TG
-		if (tgBotStatus === settingConst.tgBotStatus.OPEN && tgChatId) {
-			await telegramService.sendEmailToBot({ env }, emailRow)
-		}
-
-		//转发到其他邮箱
-		if (forwardStatus === settingConst.forwardStatus.OPEN && forwardEmail) {
-
-			const emails = forwardEmail.split(',');
-
-			await Promise.all(emails.map(async email => {
-
-				try {
-					await message.forward(email);
-				} catch (e) {
-					console.error({ operation: 'email.forward', ...errorDetails(e) });
-				}
-
-			}));
-
-		}
-
-		//转发到 Webhook
-		if (webhookStatus === settingConst.webhookStatus.OPEN && webhookUrl) {
-			await webhookService.sendEmail({ env }, emailRow, webhookUrl, webhookRetry, webhookSecret);
-		}
-
 	} catch (e) {
-		console.error({ operation: 'email.receive', ...errorDetails(e) });
-		throw e
+		console.error('Inbound mail processing failed');
+		throw e;
 	}
 }
 

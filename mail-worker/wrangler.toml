@@ -1,10 +1,12 @@
-name = "cloud-mail"
+name = "cmx"
+workers_dev = false
+preview_urls = false
 main = "src/index.js"
 compatibility_date = "2026-12-07"
 keep_vars = true
 
 [observability]
-enabled = true
+enabled = false
 
 #[[d1_databases]]
 #binding = "db"			# D1 binding name; do not change
@@ -22,12 +24,6 @@ enabled = true
 #[[send_email]]
 #name = "email"			# Cloudflare Email Sending; used first if configured
 
-[[send_email]]
-name = "forward"		# Forward in-app mail to other verified addresses; not limited to one address
-
-[ai]
-binding = "ai"
-
 [assets]
 binding = "assets"		# Assets binding name; do not change
 directory = "./dist"	# Built Vue assets directory, default dist
@@ -35,7 +31,7 @@ not_found_handling = "single-page-application"
 run_worker_first = [ "/api/*", "/oss/*", "/static/*", "/attachments/*", "/proxy", "/realtime" ]
 
 [triggers]
-crons = ["0 * * * *"]	# Hourly cron; resetDaySendCount only runs at UTC 0
+crons = ["0 * * * *", "7,22,37,52 * * * *"]	# Hourly cron; resetDaySendCount only runs at UTC 0
 
 [[durable_objects.bindings]]
 name = "ws"

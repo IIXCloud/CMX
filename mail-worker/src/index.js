@@ -1,3 +1,5 @@
+import { allowed } from './access.mjs';
+import { maintain } from './retention.mjs';
 import cache from './infra/cache';
 import app from './hono/webs';
 import { email } from './email/email';
@@ -13,7 +15,11 @@ export { MailHub } from './websocket/hub'; // Durable Object 必须从 Worker �
 export default {
 	 async fetch(req, env, ctx) {
 
+		if (!await allowed(req, env)) return new Response('Forbidden', {status:403});
 		const url = new URL(req.url)
+		if (/^\/api\/(oauth|register|email\/send|telegram|webhooks|test)(\/|$)/i.test(url.pathname)) {
+			return new Response('Disabled', {status:403});
+		}
 
 		// WebSocket：浏览器连 /realtime，转到 MailHub Durable Object
 		if (url.pathname === '/realtime') {
@@ -46,6 +52,10 @@ export default {
 	},
 	email: email,
 	async scheduled(c, env, ctx) {
+		if (c.cron === '7,22,37,52 * * * *') {
+			await maintain(env, emailService);
+			return;
+		}
 		if (c.cron === '*/30 * * * *') {
 			await analysisService.refreshEchartsCache({ env })
 			return;
@@ -54,7 +64,7 @@ export default {
 		await cache({ env }).clearExpired();
 		await verifyRecordService.clearRecord({ env })
 		await userService.resetDaySendCount({ env })
-		await emailService.autoClean({ env })
+		// CMX retention replaces the upstream cleanup schedule.
 		await analysisService.refreshEchartsCache({ env })
 		await oauthService.clearNoBindOathUser({ env })
 	},
