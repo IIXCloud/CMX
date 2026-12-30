@@ -1,0 +1,164 @@
+#requires -Version 7.4
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$')][string]$Domain,
+    [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9-]+-$')][string]$Prefix,
+    [ValidateRange(1,30)][int]$CopyPassword
+)
+$ErrorActionPreference='Stop'
+if (!$IsWindows) {throw 'Run under your normal Windows user on the approved PC.'}
+$Domain=$Domain.ToLowerInvariant()
+$Prefix=$Prefix.ToLowerInvariant()
+$folder=Join-Path $env:LOCALAPPDATA "CMX\$Domain"
+$admin="admin@$Domain"
+$site="https://amails.$Domain/api"
+$names=@(1..30 | ForEach-Object { '{0}{1:00}@{2}' -f $Prefix,$_,$Domain })
+if ($CopyPassword) {
+    $addr=$names[$CopyPassword-1]
+    $cred=Import-Clixml -LiteralPath "$folder\$addr.xml"
+    if ($cred.UserName -ne $addr) { throw 'Credential mismatch' }
+    Set-Clipboard -Value $cred.GetNetworkCredential().Password
+    Write-Host "Password for $addr copied. Paste into a password manager and clear your clipboard."
+    return
+}
+
+function Invoke-CmxRequest($Path,$Body=$null,$Method='GET') {
+    $params=@{Uri="$site/$Path";Certificate=$cert;Headers=$session;MaximumRedirection=0;TimeoutSec=35}
+    if ($null -ne $Body) {
+        $Method='POST'
+        $params.Body=ConvertTo-Json $Body -Compress
+        $params.ContentType='application/json'
+    }
+    $r=Invoke-RestMethod @params -Method $Method
+    if ($r.code -ne 200) {throw "CMX refused $Path (code $($r.code)). Check login, mailbox conflicts and permissions."}
+    return $r.data
+}
+function Invoke-CmxRouting($Suffix,$Body=$null) {
+    $params=@{Uri="$rulesUrl$Suffix";Authentication='Bearer';Token=$token;MaximumRedirection=0;TimeoutSec=35;Method='GET'}
+    if ($null -ne $Body) {
+        $params.Method='POST'
+        $params.ContentType='application/json'
+        $params.Body=ConvertTo-Json $Body -Depth 6 -Compress
+    }
+    $r=Invoke-RestMethod @params
+    if ($r.success -ne $true) {throw 'Routing request failed. Check the zone and Email Routing Rules permission.'}
+    return $r
+}
+function Get-CmxRoutes {
+    $catch=(Invoke-CmxRouting '/catch_all').result
+    if (!$catch -or ($catch.enabled -and $catch.actions[0].type -ne 'drop')) {throw 'Check catch-all. Must be off or Drop.'}
+    $seen=@{}
+    for ($page=1;$page -le 20;$page++) {
+        $r=Invoke-CmxRouting "?page=$page&per_page=50"
+        foreach ($rule in $r.result) {
+            foreach ($m in $rule.matchers) {
+                if ($m.type -ne 'literal' -or $m.field -ne 'to') {continue}
+                $addr=$m.value
+                if ($addr -ne $admin -and $addr -notin $names) {continue}
+                if ($seen.ContainsKey($addr) -or !$rule.enabled -or $rule.actions.Count -ne 1 -or
+                    $rule.actions[0].type -ne 'worker' -or $rule.actions[0].value[0] -cne 'cmx') {
+                    throw "Conflicting rule for $addr. No existing rules will be changed."
+                }
+                $seen[$addr]=$true
+            }
+        }
+        if ($r.result_info.total_pages -and $page -ge $r.result_info.total_pages) {break}
+        if (!$r.result_info.total_pages -and $r.result.Count -lt 50) {break}
+        if ($page -eq 20) {throw 'Too many rule pages'}
+    }
+    if (!$seen[$admin]) {throw 'Cannot verify the existing admin route to cmx. Check Zone ID.'}
+    return $seen
+}
+function Get-CmxUsers {
+    $data=Invoke-CmxRequest "user/list?email=$Prefix&size=50&num=1"
+    if ($null -eq $data.total -or $data.total -gt 50) {throw 'Cannot verify user list'}
+    $seen=@{}
+    foreach ($u in $data.list) {
+        if ($u.email -in $names) {
+            if ($u.isDel -ne 0 -or $u.status -ne 0 -or $u.accountCount -lt 1 -or $u.type -ne $role.roleId) {
+                throw "Existing user requires review: $($u.email)"
+            }
+            $seen[$u.email]=$true
+        }
+    }
+    return $seen
+}
+function Get-CmxLocalCredential($addr) {
+    $path="$folder\$addr.xml"
+    if (!(Test-Path -LiteralPath $path)) {
+        $random=[Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(15))
+        $secret=ConvertTo-SecureString $random -AsPlainText -Force
+        [pscredential]::new($addr,$secret) | Export-Clixml -LiteralPath $path -NoClobber
+    }
+    $record=Import-Clixml -LiteralPath $path
+    if ($record.UserName -ne $addr) {throw 'Unexpected credential file'}
+    return $record
+}
+function Start-CmxProvision {
+    $routes=Get-CmxRoutes
+    $defaults=@(Invoke-CmxRequest 'role/list' | Where-Object { $_.isDefault -eq 0 })
+    if ($defaults.Count -ne 1) {throw 'Check default user role'}
+    $role=$defaults[0]
+    $perms=@(Invoke-CmxRequest 'role/tree' | ForEach-Object { $_.children } | Where-Object { $_.permId -in $role.permIds })
+    if ($role.key -eq 'admin' -or $role.name -eq 'admin' -or !$perms.Count -or
+        ($perms | Where-Object { $_.permKey -match '^(user|role|all-email|setting|analysis|reg-key):' }) -or
+        ($role.availDomain.Count -and $Domain -notin $role.availDomain) -or '*' -in $role.banEmail) {
+        throw 'Review the default role. Use a regular mailbox role without admin access.'
+    }
+    $users=Get-CmxUsers
+    foreach ($addr in $names) {
+        if ($users[$addr] -and !$routes[$addr] -and !(Test-Path -LiteralPath "$folder\$addr.xml")) {
+            throw "Existing account without a route: $addr. Ownership review required."
+        }
+        if (!$users[$addr] -and $routes[$addr]) {throw "Existing route without a user: $addr. Review before assigning."}
+    }
+    $null=New-Item -ItemType Directory -Path $folder -Force
+    foreach ($addr in $names) {
+        if (!$users[$addr]) {
+            $record=Get-CmxLocalCredential $addr
+            $null=Invoke-CmxRequest 'user/add' @{email=$addr;password=$record.GetNetworkCredential().Password;type=$role.roleId}
+            Write-Host "Created $addr"
+        }
+    }
+    $users=Get-CmxUsers
+    if ($users.Count -ne 30) {throw 'Account verification failed. Routing paused.'}
+    foreach ($addr in $names) {
+        if (!$routes[$addr]) {
+            $null=Invoke-CmxRouting '' @{enabled=$true;matchers=@(@{type='literal';field='to';value=$addr});actions=@(@{type='worker';value=@('cmx')})}
+            Write-Host "Routed $addr"
+        }
+    }
+    $routes=Get-CmxRoutes
+    foreach ($addr in $names) {if (!$routes[$addr]) {throw "Route not verified for $addr"}}
+    Write-Host 'Verified 30 active accounts and 30 exact routes. No passwords were reset. Test delivery separately.'
+}
+$certs=@(Get-ChildItem Cert:\CurrentUser\My | Where-Object {
+    $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) -and $_.Issuer -like '*Cloudflare*'
+})
+if (!$certs.Count) {throw 'No active Cloudflare client certificate found in Current User / Personal.'}
+$cert=$certs[0]
+if ($certs.Count -gt 1) {
+    $fp=(Read-Host 'Enter your approved SHA256 fingerprint').Replace(':','').Trim()
+    $cert=$certs | Where-Object { $_.GetCertHashString('SHA256') -eq $fp } | Select-Object -First 1
+    if (!$cert) {throw 'Certificate not found'}
+}
+$zone=(Read-Host "Cloudflare Zone ID for $Domain").Trim()
+if ($zone -notmatch '^[a-f0-9]{32}$') {throw 'Expected a 32-character Zone ID'}
+$rulesUrl="https://api.cloudflare.com/client/v4/zones/$zone/email/routing/rules"
+$token=Read-Host 'Temporary Cloudflare Email Routing Rules Edit token' -AsSecureString
+$session=@{}
+try {
+    $pw=Read-Host "CMX password for $admin" -AsSecureString
+    $login=Invoke-CmxRequest 'login' @{email=$admin;password=[pscredential]::new($admin,$pw).GetNetworkCredential().Password}
+    if (!$login.token) {throw 'Login failed'}
+    $session.Authorization=$login.token
+    Start-Sleep -Seconds 2
+    Start-CmxProvision
+} finally {
+    if ($session.Authorization) {
+        try { $null=Invoke-CmxRequest 'logout' $null 'DELETE' } catch { Write-Warning 'CMX session logout failed.' }
+    }
+    $session.Clear()
+    $token.Dispose()
+    if ($pw) {$pw.Dispose()}
+}
