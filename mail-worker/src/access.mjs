@@ -7,8 +7,19 @@ const parse = value => JSON.parse(new TextDecoder().decode(decode(value)));
 export async function allowed(req, env) {
     try {
         const url = new URL(req.url);
-        if (url.protocol !== 'https:' || url.host !== env.CMX_HOST ||
-            !/^[a-z0-9-]+$/.test(env.CMX_TEAM || '') || !env.CMX_AUD) return false;
+        if (url.protocol !== 'https:' || url.host !== env.CMX_HOST) return false;
+        if (env.CMX_AUTH === 'mtls') {
+            // Only edge-provided metadata is authoritative. Never accept client headers.
+            const cert = req.cf?.tlsClientAuth;
+            if (cert?.certPresented !== '1' || cert.certVerified !== 'SUCCESS' ||
+                cert.certRevoked !== '0') return false;
+            const normalize = value => value.trim().replaceAll(':', '').toLowerCase();
+            const fingerprint = normalize(cert.certFingerprintSHA256);
+            return /^[a-f0-9]{64}$/.test(fingerprint) &&
+                env.CMX_CERTS.split(',').map(normalize).includes(fingerprint);
+        }
+        if (env.CMX_AUTH && env.CMX_AUTH !== 'access') return false;
+        if (!/^[a-z0-9-]+$/.test(env.CMX_TEAM || '') || !env.CMX_AUD) return false;
         const issuer = 'https://' + env.CMX_TEAM + '.cloudflareaccess.com';
         const parts = req.headers.get('Cf-Access-Jwt-Assertion')?.split('.');
         if (parts?.length !== 3) return false;

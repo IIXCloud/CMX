@@ -7,10 +7,10 @@ import {allowed} from './src/access.mjs';
 function fixture() {
     const db = new DatabaseSync(':memory:');
     db.exec(`CREATE TABLE email(email_id INTEGER PRIMARY KEY, type INTEGER, create_time TEXT);
-        CREATE TABLE attachments(email_id INTEGER);
+        CREATE TABLE attachments(email_id INTEGER, key TEXT, size INTEGER);
         INSERT INTO email VALUES(1,1,datetime('now','-3 days')), (2,0,datetime('now','-24 hours')),
         (3,0,datetime('now','-2 hours')), (4,0,datetime('now','-1 hour')), (5,0,datetime('now'));
-        INSERT INTO attachments VALUES(4);`);
+        INSERT INTO attachments VALUES(4,'a',25);`);
     const env = {CMX_RETENTION:'24h-80', db:{prepare(sql) {
         const stmt = db.prepare(sql);
         let args=[];
@@ -41,7 +41,7 @@ test('80% triggers, 60% stops',async()=>{
 });
 test('object pressure skips messages without files',async()=>{
     const {env,service,removed}=fixture();
-    await maintain(env,service,()=>[1,removed.includes(4)?6e9:8e9]);
+    await maintain(env,service,()=>[1,removed.includes(4)?6e8:8e8]);
     assert.deepEqual(removed,[2,4]);
 });
 test('stalled reclamation pauses even across runs',async()=>{
@@ -49,10 +49,26 @@ test('stalled reclamation pauses even across runs',async()=>{
     for(let i=0;i<2;i++) await maintain(env,service,()=>[400e6,0]);
     assert.deepEqual(removed,[2,3]);
 });
-test('bucket pagination',async()=>{
+test('KV estimate counts a shared attachment only once',async()=>{
     const {env}=fixture();
-    env.r2={list:({cursor})=>({objects:[{size:25}],truncated:!cursor,cursor:'next'})};
-    assert.deepEqual(await usage(env),[1000,50]);
+    env.db.prepare("INSERT INTO attachments VALUES(5,'a',25),(5,'b',12)").run();
+    assert.deepEqual(await usage(env),[1000,37]);
+});
+test('device mode accepts only an approved valid certificate on this host',async()=>{
+    const fingerprint='ab'.repeat(32);
+    const env={CMX_AUTH:'mtls', CMX_HOST:'mail.example.org',
+        CMX_CERTS:'cd'.repeat(32)+', '+Array(32).fill('AB').join(':')};
+    const cert={certVerified:'SUCCESS',certPresented:'1',certRevoked:'0',
+        certFingerprintSHA256:fingerprint};
+    const req={url:'https://mail.example.org/',cf:{tlsClientAuth:cert}};
+    assert.equal(await allowed(req,env),true);
+    for (const patch of [{certPresented:'0'},{certVerified:'NONE'},{certRevoked:'1'},
+        {certFingerprintSHA256:'12'.repeat(32)},{certFingerprintSHA256:''}])
+        assert.equal(await allowed({...req,cf:{tlsClientAuth:{...cert,...patch}}},env),false);
+    assert.equal(await allowed(req,{...env,CMX_CERTS:''}),false);
+    assert.equal(await allowed(req,{...env,CMX_AUTH:'unknown'}),false);
+    assert.equal(await allowed(req,{...env,CMX_HOST:'elsewhere.example.org'}),false);
+    assert.equal(await allowed(new Request(req.url,{headers:{'Client-Cert':fingerprint}}),env),false);
 });
 test('Access checks signature, issuer, audience, expiry and host',async t=>{
     const env={CMX_TEAM:'demo',CMX_HOST:'mail.example.org',CMX_AUD:'example'};

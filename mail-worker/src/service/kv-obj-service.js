@@ -3,7 +3,11 @@ import { publicFileHeaders } from '../utils/att-headers';
 const kvObjService = {
 
 	async putObj(c, key, content, metadata) {
-		await c.env.kv.put(key, content, { metadata: metadata });
+		const options = { metadata };
+		if (key.startsWith('attachments/') && c.env.CMX_RETENTION === '24h-80') {
+			options.expirationTtl = 86400;
+		}
+		await c.env.kv.put(key, content, options);
 	},
 
 	async deleteObj(c, keys) {

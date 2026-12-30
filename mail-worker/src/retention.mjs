@@ -1,21 +1,18 @@
-// Dedicated D1 and R2 only. Permanent deletion requires explicit deployment opt-in.
+// Dedicated D1 and KV only. Permanent deletion requires explicit deployment opt-in.
 const MB = 1_000_000;
-const HIGH = [400 * MB, 8000 * MB];
-const LOW = [300 * MB, 6000 * MB];
+const HIGH = [400 * MB, 800 * MB];
+const LOW = [300 * MB, 600 * MB];
 
 export async function usage(env) {
     const { meta } = await env.db.prepare('SELECT 1').all();
     if (!Number.isSafeInteger(meta.size_after)) throw Error('Missing D1 size');
-    let bytes = 0, cursor;
-    if (env.r2) {
-        for (let page = 0; ; page++) {
-            if (page >= 10) throw Error('Bucket listing too large for automatic cleanup');
-            const result = await env.r2.list({limit: 1000, cursor});
-            for (const object of result.objects) bytes += object.size;
-            if (!result.truncated) break;
-            cursor = result.cursor;
-        }
-    }
+    // KV has no per-namespace byte gauge. Count each stored file key once.
+    const {results} = await env.db.prepare(
+        'SELECT COALESCE(SUM(bytes), 0) AS total FROM ' +
+        '(SELECT MAX(size) AS bytes FROM attachments GROUP BY key)'
+    ).all();
+    const bytes = results[0].total;
+    if (!Number.isSafeInteger(bytes) || bytes < 0) throw Error('Invalid attachment size');
     return [meta.size_after, bytes];
 }
 
