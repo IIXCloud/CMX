@@ -8,21 +8,16 @@ keep_vars = true
 [observability]
 enabled = false
 
-#[[d1_databases]]
-#binding = "db"			# D1 binding name; do not change
-#database_name = ""		# D1 database name
-#database_id = ""		# D1 database id
+# Wrangler provisions dedicated storage on first deploy.
+# R2 requires an active subscription. Never attach shared production storage.
+[[d1_databases]]
+binding = "db"
 
-#[[kv_namespaces]]
-#binding = "kv"			# KV binding name; do not change
-#id = ""					# KV namespace id
+[[kv_namespaces]]
+binding = "kv"
 
-#[[r2_buckets]]
-#binding = "r2"			# R2 binding name; do not change
-#bucket_name = ""		# R2 bucket name
-
-#[[send_email]]
-#name = "email"			# Cloudflare Email Sending; used first if configured
+[[r2_buckets]]
+binding = "r2"
 
 [assets]
 binding = "assets"		# Assets binding name; do not change
