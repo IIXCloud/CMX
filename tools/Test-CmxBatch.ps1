@@ -23,6 +23,9 @@ function Invoke-RestMethod {
             return @{success=$true}
         }
         $all=@(foreach($k in $fakeRoutes.Keys){@{enabled=$true;matchers=@(@{field='to';type='literal';value=$k});actions=@(@{type='worker';value=@('cmx')})}})
+        if ($mode -eq 'conflict') {
+            $all+=@{enabled=$true;matchers=@(@{field='to';type='literal';value='test-04@example.org'});actions=@(@{type='forward';value=@('elsewhere@example.org')})}
+        }
         return @{success=$true;result=$all}
     }
     if (!$Certificate -or $Token -or $Uri -notlike 'https://amails.example.org/api/*'){throw 'Incorrect CMX request'}
@@ -41,12 +44,28 @@ function Invoke-RestMethod {
         default {throw 'Unexpected endpoint'}
     }
 }
-function Test-RunBatch { & "$PSScriptRoot/New-CmxBatch.ps1" -Domain example.org -Prefix 'test-' }
+function Test-RunBatch { & "$PSScriptRoot/New-CmxBatch.ps1" -Domain example.org -Prefix 'test-' -DesktopCsv }
 $mode='catch'
 try { Test-RunBatch; throw 'Allowed catch-all' } catch { if ($_.Exception.Message -notlike 'Check catch-all*'){throw} }
+$mode='conflict'
+$desktop=[Environment]::GetFolderPath('DesktopDirectory','Create')
+function Test-Export($expected) {
+    $file=[IO.Directory]::GetFiles($desktop,'CMX-Passwords-*.csv') | Sort-Object | Select-Object -Last 1
+    $rows=@(Import-Csv -LiteralPath $file)
+    if ($rows.Count -ne $expected) {throw 'Wrong export count'}
+    foreach ($row in $rows) {
+        if (!$fakeUsers[$row.Username] -or !$passSet[$row.Password]) {throw 'Bad credential export'}
+    }
+    Remove-Item -LiteralPath $file
+}
+Test-RunBatch
+if ($fakeUsers.Count -ne 29 -or $fakeUsers['test-04@example.org'] -or $fakeRoutes['test-04@example.org']) {throw 'Conflict was not preserved'}
+Test-Export 29
 $mode='normal'
 Test-RunBatch
+Test-Export 30
 Test-RunBatch
+Test-Export 30
 if ($fakeUsers.Count -ne 30 -or $fakeRoutes.Count -ne 31 -or $passSet.Count -ne 30) {throw 'Incorrect totals'}
 foreach($k in $fakeUsers.Keys){
     $cred=Import-Clixml "$env:LOCALAPPDATA\CMX\example.org\$k.xml"

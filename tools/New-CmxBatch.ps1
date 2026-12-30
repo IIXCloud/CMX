@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$')][string]$Domain,
-    [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9-]+-$')][string]$Prefix,
+    [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9-]*-$')][string]$Prefix,
+    [switch]$DesktopCsv,
     [ValidateRange(1,30)][int]$CopyPassword
 )
 $ErrorActionPreference='Stop'
@@ -57,7 +58,9 @@ function Get-CmxRoutes {
                 if ($addr -ne $admin -and $addr -notin $names) {continue}
                 if ($seen.ContainsKey($addr) -or !$rule.enabled -or $rule.actions.Count -ne 1 -or
                     $rule.actions[0].type -ne 'worker' -or $rule.actions[0].value[0] -cne 'cmx') {
-                    throw "Conflicting rule for $addr. No existing rules will be changed."
+                    $seen[$addr]=$false
+                    Write-Warning "Skipped $addr (existing or duplicate rule, enabled=$($rule.enabled), action=$($rule.actions[0].type))."
+                    continue
                 }
                 $seen[$addr]=$true
             }
@@ -76,7 +79,9 @@ function Get-CmxUsers {
     foreach ($u in $data.list) {
         if ($u.email -in $names) {
             if ($u.isDel -ne 0 -or $u.status -ne 0 -or $u.accountCount -lt 1 -or $u.type -ne $role.roleId) {
-                throw "Existing user requires review: $($u.email)"
+                $seen[$u.email]=$false
+                Write-Warning "Skipping existing user requiring review: $($u.email)"
+                continue
             }
             $seen[$u.email]=$true
         }
@@ -106,31 +111,65 @@ function Start-CmxProvision {
         throw 'Review the default role. Use a regular mailbox role without admin access.'
     }
     $users=Get-CmxUsers
-    foreach ($addr in $names) {
-        if ($users[$addr] -and !$routes[$addr] -and !(Test-Path -LiteralPath "$folder\$addr.xml")) {
-            throw "Existing account without a route: $addr. Ownership review required."
-        }
-        if (!$users[$addr] -and $routes[$addr]) {throw "Existing route without a user: $addr. Review before assigning."}
-    }
     $null=New-Item -ItemType Directory -Path $folder -Force
+    $eligible=@()
     foreach ($addr in $names) {
+        if (($routes.ContainsKey($addr) -and !$routes[$addr]) -or
+            ($users.ContainsKey($addr) -and !$users[$addr])) {continue}
+        if ($users[$addr] -and !$routes[$addr] -and !(Test-Path -LiteralPath "$folder\$addr.created")) {
+            Write-Warning "Existing user without a confirmed batch record. Skipping $addr"
+            continue
+        }
+        if (!$users[$addr] -and $routes[$addr]) {
+            Write-Warning "Existing CMX route without a user. Skipping $addr"
+            continue
+        }
         if (!$users[$addr]) {
             $record=Get-CmxLocalCredential $addr
             $null=Invoke-CmxRequest 'user/add' @{email=$addr;password=$record.GetNetworkCredential().Password;type=$role.roleId}
+            Set-Content -LiteralPath "$folder\$addr.created" -Value 'created'
             Write-Host "Created $addr"
         }
+        $eligible+=$addr
     }
     $users=Get-CmxUsers
-    if ($users.Count -ne 30) {throw 'Account verification failed. Routing paused.'}
-    foreach ($addr in $names) {
+    foreach ($addr in $eligible) {
+        if (!$users[$addr]) { throw "Could not verify user $addr. Rerun after checking CMX." }
         if (!$routes[$addr]) {
             $null=Invoke-CmxRouting '' @{enabled=$true;matchers=@(@{type='literal';field='to';value=$addr});actions=@(@{type='worker';value=@('cmx')})}
             Write-Host "Routed $addr"
         }
     }
     $routes=Get-CmxRoutes
-    foreach ($addr in $names) {if (!$routes[$addr]) {throw "Route not verified for $addr"}}
-    Write-Host 'Verified 30 active accounts and 30 exact routes. No passwords were reset. Test delivery separately.'
+    $verified=@($eligible | Where-Object { $routes[$_] -and $users[$_] })
+    Write-Host "Verified $($verified.Count) of 30 accounts and routes. No password resets."
+    if ($DesktopCsv) {
+        $rows=@(foreach ($addr in $verified) {
+            $path="$folder\$addr.xml"
+            if (!(Test-Path -LiteralPath $path) -or !(Test-Path -LiteralPath "$folder\$addr.created")) {
+                Write-Warning "Password not available locally for $addr"
+                continue
+            }
+            $saved=Import-Clixml -LiteralPath $path
+            if ($saved.UserName -ne $addr) {throw 'Credential mismatch'}
+            $value=$saved.GetNetworkCredential().Password
+            if ($value -cnotmatch '^[A-F0-9]{30}$') {throw 'Unexpected saved password format'}
+            [pscustomobject]@{Username=$addr;Password=$value}
+        })
+        if (!$rows.Count) {Write-Warning 'No confirmed local passwords to export.'; return}
+        $desktop=[Environment]::GetFolderPath('DesktopDirectory')
+        if (!$desktop) {throw 'Desktop unavailable'}
+        $csv=Join-Path $desktop "CMX-Passwords-$(Get-Date -Format yyyyMMdd-HHmmss-fff).csv"
+        # Restrict local read access before writing any passwords.
+        $null=New-Item -ItemType File -Path $csv -ErrorAction Stop
+        $acl=Get-Acl -LiteralPath $csv
+        $acl.SetAccessRuleProtection($true,$false)
+        $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
+        Set-Acl -LiteralPath $csv -AclObject $acl
+        $rows | Export-Csv -NoTypeInformation -LiteralPath $csv -Encoding utf8BOM
+        Write-Host "Exported $($rows.Count) original passwords to $csv. Plaintext: move to your password manager and delete the CSV."
+    }
 }
 $certs=@(Get-ChildItem Cert:\CurrentUser\My | Where-Object {
     $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) -and $_.Issuer -like '*Cloudflare*'
