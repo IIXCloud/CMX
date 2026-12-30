@@ -35,6 +35,7 @@ new_sqlite_classes = ["MailHub"]
 
 
 [vars]
+CMX_RETENTION = "24h-80"
 #ai_model = ""			# AI model; defaults to @cf/meta/llama-3.1-8b-instruct-fast
 #analysis_cache = false			# Enable analytics cache
 #orm_log = false			# SQL logging

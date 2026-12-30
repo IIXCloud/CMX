@@ -1,3 +1,4 @@
+import { acceptInbound } from '../inbound.mjs';
 import PostalMime from 'postal-mime';
 import emailService from '../service/email-service';
 import accountService from '../service/account-service';
@@ -31,6 +32,10 @@ export async function email(message, env, ctx) {
 		}
 
 		const email = await PostalMime.parse(message.raw);
+		if (!acceptInbound(email, message.to, env.admin)) {
+			message.setReject('Inbound mail policy');
+			return;
+		}
 
 
 		const blockFlag = checkBlock(blackSubject, blackContent, blackFrom, email);

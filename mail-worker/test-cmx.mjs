@@ -92,3 +92,25 @@ test('Access checks signature, issuer, audience, expiry and host',async t=>{
     assert.equal(await allowed(await request(),{...env,CMX_HOST:'other'}),false);
     assert.equal(await allowed(new Request('https://mail.example.org'),env),false);
 });
+
+import {acceptInbound} from './src/inbound.mjs';
+test('authenticated senders, forged results and admin isolation',()=>{
+    const make=(...results)=>({from:{address:'a@example.org'},headers:[{key:'from'},...results.map(value=>({key:'authentication-results',value}))]});
+    const pass='mx.cloudflare.net; spf=pass; dmarc=pass header.from=example.org';
+    assert.ok(acceptInbound(make(pass),'one','admin'));
+    for (const bad of ['mx.cloudflare.net; dmarc=fail','other; dmarc=pass','mx.cloudflare.net; spf=pass (x; dmarc=pass )','mx.cloudflare.net; spf=pass reason="x; dmarc=pass "']){
+        assert.equal(acceptInbound(make(bad,pass),'one','admin'),false);
+    }
+    assert.ok(acceptInbound(make(),'admin','admin'));
+    assert.equal(acceptInbound(make(),'one','admin'),false);
+});
+test('unverified sign-in fallback keeps digits only',()=>{
+    const mail={from:{address:'noreply@signin.autodesk.com'},headers:[{key:'from'}],html:'<b>123456</b> https://example.org',attachments:[{}]};
+    assert.ok(acceptInbound(mail,'one','admin'));
+    assert.match(mail.text,/123456/);
+    assert.doesNotMatch(mail.text,/https/);
+    assert.match(mail.subject,/UNVERIFIED/);
+    assert.equal(mail.html,'');
+    assert.equal(mail.attachments.length,0);
+    assert.equal(acceptInbound({...mail,from:{address:'noreply@signin.autodesk.com.example.org'}},'one','admin'),false);
+});
