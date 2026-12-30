@@ -1,0 +1,75 @@
+name: Deploy CMX
+on:
+  push:
+    branches: [cmx/receive-only-retention]
+    paths:
+      - '.github/workflows/cmx-deploy.yml'
+      - 'mail-worker/**'
+      - 'mail-vue/**'
+permissions:
+  contents: read
+concurrency:
+  group: cmx-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.repository == 'IIXCloud/CMX' && github.ref == 'refs/heads/cmx/receive-only-retention'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mail-worker
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Test and build without production credentials
+        run: |
+          set -eu
+          node --test test-cmx.mjs
+          npm install --global pnpm@10.28.2
+          pnpm install --frozen-lockfile
+          pnpm --dir ../mail-vue install --frozen-lockfile
+          pnpm --dir ../mail-vue run build
+          test -s dist/index.html
+          # The UI was built above. Do not rerun the build hook with secrets.
+          sed -i '/^\[build\]$/,$d' wrangler.toml
+          python3 - <<'PY'
+          import tomllib
+          with open('wrangler.toml','rb') as f:
+              cfg = tomllib.load(f)
+          assert cfg['name'] == 'cmx' and cfg['keep_vars'] is True
+          assert cfg['workers_dev'] is False and cfg['preview_urls'] is False
+          assert cfg['assets']['run_worker_first'] is True
+          assert cfg['d1_databases'] == [{'binding':'db'}]
+          assert cfg['kv_namespaces'] == [{'binding':'kv'}]
+          assert not set(cfg).intersection({'build','routes','route','r2_buckets','send_email','email','ai'})
+          PY
+          ./node_modules/.bin/wrangler deploy --dry-run
+      - name: Deploy private Worker and verify storage bindings
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eu
+          test -n "$CLOUDFLARE_API_TOKEN" && test -n "$CLOUDFLARE_ACCOUNT_ID" || { echo 'Missing Cloudflare secrets'; exit 1; }
+          ./node_modules/.bin/wrangler deploy > "$RUNNER_TEMP/cmx-deploy.log"
+          python3 - <<'PY'
+          import json, os, urllib.request
+          url = 'https://api.cloudflare.com/client/v4/accounts/' + os.environ['CLOUDFLARE_ACCOUNT_ID'] + '/workers/scripts/cmx/'
+          def get(path):
+              req = urllib.request.Request(url + path, headers={'Authorization':'Bearer '+os.environ['CLOUDFLARE_API_TOKEN']})
+              with urllib.request.urlopen(req, timeout=20) as res:
+                  return json.load(res)['result']
+          bindings = {b['name']:b['type'] for b in get('settings')['bindings']}
+          assert bindings.get('db') == 'd1' and bindings.get('kv') == 'kv_namespace'
+          sub = get('subdomain')
+          assert sub['enabled'] is False and not sub.get('previews_enabled')
+          print('CMX deployed. D1 and KV bound. Workers.dev and preview URLs disabled.')
+          PY

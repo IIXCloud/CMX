@@ -1,0 +1,17 @@
+name: Test Windows provisioning offline
+on:
+  push:
+    branches: [cmx/receive-only-retention]
+    paths: ['tools/*CmxBatch.ps1','.github/workflows/cmx-batch-test.yml']
+permissions:
+  contents: read
+jobs:
+  simulate:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: ./tools/Test-CmxBatch.ps1
