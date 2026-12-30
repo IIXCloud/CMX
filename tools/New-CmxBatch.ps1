@@ -101,12 +101,14 @@ function Get-CmxLocalCredential($addr) {
 }
 function Start-CmxProvision {
     $routes=Get-CmxRoutes
-    $defaults=@(Invoke-CmxRequest 'role/list' | Where-Object { $_.isDefault -eq 0 })
-    if ($defaults.Count -ne 1) {throw 'Check default user role'}
+    $defaults=@(Invoke-CmxRequest 'role/list' | Where-Object { $_.isDefault -eq 1 })
+    if ($defaults.Count -ne 1) {throw "Expected one default mailbox role, found $($defaults.Count). Check CMX role settings."}
     $role=$defaults[0]
     $perms=@(Invoke-CmxRequest 'role/tree' | ForEach-Object { $_.children } | Where-Object { $_.permId -in $role.permIds })
-    if ($role.key -eq 'admin' -or $role.name -eq 'admin' -or !$perms.Count -or
-        ($perms | Where-Object { $_.permKey -match '^(user|role|all-email|setting|analysis|reg-key):' }) -or
+    $allowed=@('account:query','account:add','account:delete','email:delete','my:delete','folder:add')
+    if ($role.roleId -lt 1 -or $role.key -match 'admin' -or $role.name -match 'admin|管理员' -or !$perms.Count -or
+        $perms.Count -ne $role.permIds.Count -or
+        ($perms | Where-Object { $_.permKey -notin $allowed }) -or
         ($role.availDomain.Count -and $Domain -notin $role.availDomain) -or '*' -in $role.banEmail) {
         throw 'Review the default role. Use a regular mailbox role without admin access.'
     }

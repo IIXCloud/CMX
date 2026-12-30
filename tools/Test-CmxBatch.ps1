@@ -32,11 +32,11 @@ function Invoke-RestMethod {
     switch -Wildcard ($Uri) {
         '*/login' {return @{code=200;data=@{token='test'}}}
         '*/logout' {return @{code=200}}
-        '*/role/list' {return @{code=200;data=@(@{roleId=2;name='user';permIds=@(10);isDefault=0})}}
-        '*/role/tree' {return @{code=200;data=@(@{children=@(@{permId=10;permKey='account:query'})})}}
+        '*/role/list' {return @{code=200;data=@(@{roleId=2;name='user';permIds=@(10);isDefault=1},@{roleId=3;name='admin';permIds=@(11);isDefault=0})}}
+        '*/role/tree' {return @{code=200;data=@(@{children=@(@{permId=10;permKey=$(if ($mode -eq 'unsafe') {'user:add'} else {'account:query'})})})}}
         '*/user/list*' {return @{code=200;data=@{list=@($fakeUsers.Values);total=$fakeUsers.Count}}}
         '*/user/add' {
-            if ($fakeUsers[$p.email] -or $passSet[$p.password] -or $p.password.Length -ne 30){throw 'Invalid creation'}
+            if ($p.type -ne 2 -or $fakeUsers[$p.email] -or $passSet[$p.password] -or $p.password.Length -ne 30){throw 'Invalid creation'}
             $passSet[$p.password]=$true
             $fakeUsers[$p.email]=@{email=$p.email;type=2;isDel=0;status=0;accountCount=1}
             return @{code=200}
@@ -47,6 +47,9 @@ function Invoke-RestMethod {
 function Test-RunBatch { & "$PSScriptRoot/New-CmxBatch.ps1" -Domain example.org -Prefix 'test-' -DesktopCsv }
 $mode='catch'
 try { Test-RunBatch; throw 'Allowed catch-all' } catch { if ($_.Exception.Message -notlike 'Check catch-all*'){throw} }
+$mode='unsafe'
+try { Test-RunBatch; throw 'Allowed privileged role' } catch { if ($_.Exception.Message -notlike 'Review the default role*'){throw} }
+if ($fakeUsers.Count -or $fakeRoutes.Count -ne 1) {throw 'Unexpected writes'}
 $mode='conflict'
 $desktop=[Environment]::GetFolderPath('DesktopDirectory','Create')
 function Test-Export($expected) {
